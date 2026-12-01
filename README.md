@@ -32,6 +32,10 @@ It provides a lightweight environment with:
 	•	2 managed nodes (Docker containers reachable via SSH)
 	•	Iniitial playbooks to test connectivity and install a basic service (Nginx). You can build beyond these to practice.
 
+## Kubernetes scenario
+
+[Kubernetes the Hard Way with Ansible](scenarios/kubernetes/README.md) runs one control plane and two worker containers on Apple Silicon Docker Desktop. It includes a bridge CNI and CoreDNS, with a clean bootstrap mode for installing a different CNI.
+
 ## 📂 Repository Structure
 
 ```
@@ -44,6 +48,7 @@ ansible-lab/
 │     └─ web.yml
 ├─ docker/ # Docker build context for managed nodes
 │  └─ Dockerfile
+├─ scenarios/kubernetes/ # Kubernetes the Hard Way with Ansible
 ├─ docker-compose.yml # Orchestrates lab nodes
 ├─ keys/ # SSH keypair for lab access
 └─ README.md

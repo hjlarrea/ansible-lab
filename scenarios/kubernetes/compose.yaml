@@ -1,0 +1,51 @@
+name: ansible-kubernetes
+
+x-node: &node
+  image: ansible-kubernetes-node:ubuntu-24.04
+  build:
+    context: .
+    args:
+      PUBKEY: ${PUBKEY:-}
+  platform: linux/arm64
+  privileged: true
+  cgroup: private
+  tmpfs:
+    - /run
+    - /run/lock
+  stop_signal: SIGRTMIN+3
+  stop_grace_period: 45s
+  sysctls:
+    net.ipv4.ip_forward: "1"
+
+services:
+  control:
+    <<: *node
+    hostname: control
+    ports:
+      - "127.0.0.1:2231:22"
+      - "127.0.0.1:16443:6443"
+    networks:
+      nodes:
+        ipv4_address: 172.30.240.10
+  worker-1:
+    <<: *node
+    hostname: worker-1
+    ports:
+      - "127.0.0.1:2232:22"
+    networks:
+      nodes:
+        ipv4_address: 172.30.240.11
+  worker-2:
+    <<: *node
+    hostname: worker-2
+    ports:
+      - "127.0.0.1:2233:22"
+    networks:
+      nodes:
+        ipv4_address: 172.30.240.12
+
+networks:
+  nodes:
+    ipam:
+      config:
+        - subnet: 172.30.240.0/24

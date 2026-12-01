@@ -1,0 +1,19 @@
+[Unit]
+Description={{ service.name }}
+Wants=network-online.target
+After=network-online.target {{ service.after | default('') }}
+{% if service.requires is defined %}
+Requires={{ service.requires }}
+{% endif %}
+
+[Service]
+ExecStart={{ service.exec }}
+Restart=on-failure
+RestartSec=3
+{% if service.delegate | default(false) %}
+Delegate=yes
+KillMode=process
+{% endif %}
+
+[Install]
+WantedBy=multi-user.target

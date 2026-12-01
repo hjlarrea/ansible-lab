@@ -1,0 +1,160 @@
+- name: Install control plane binaries
+  ansible.builtin.import_tasks: kubernetes-binaries.yml
+  vars:
+    kubernetes_binaries: [kubectl, kube-apiserver, kube-controller-manager, kube-scheduler]
+
+- name: Download verified etcd archive
+  ansible.builtin.get_url:
+    url: "https://github.com/etcd-io/etcd/releases/download/{{ etcd_version }}/{{ etcd_archive }}"
+    checksum: "sha256:{{ etcd_sha256 }}"
+    dest: "{{ cache_dir }}/{{ etcd_archive }}"
+    mode: "0644"
+    timeout: 120
+  vars:
+    etcd_archive: "etcd-{{ etcd_version }}-linux-arm64.tar.gz"
+  register: etcd_download
+
+- name: Install etcd and etcdctl
+  ansible.builtin.unarchive:
+    src: "{{ etcd_download.dest }}"
+    dest: "{{ bin_dir }}"
+    remote_src: true
+    extra_opts: [--strip-components=1]
+    include:
+      - "etcd-{{ etcd_version }}-linux-arm64/etcd"
+      - "etcd-{{ etcd_version }}-linux-arm64/etcdctl"
+  register: etcd_install
+
+- name: Prepare Kubernetes credentials
+  ansible.builtin.import_tasks: pki.yml
+
+- name: Start control plane components
+  ansible.builtin.include_tasks: services.yml
+  vars:
+    services:
+      - name: etcd
+        updated: "{{ etcd_install.changed }}"
+        exec: >-
+          {{ bin_dir }}/etcd --name=control --data-dir=/var/lib/etcd
+          --listen-client-urls=https://127.0.0.1:2379
+          --advertise-client-urls=https://127.0.0.1:2379
+          --listen-peer-urls=http://127.0.0.1:2380
+          --initial-advertise-peer-urls=http://127.0.0.1:2380
+          --initial-cluster=control=http://127.0.0.1:2380
+          --cert-file={{ pki_dir }}/etcd.crt --key-file={{ pki_dir }}/etcd.key
+          --trusted-ca-file={{ pki_dir }}/ca.crt --client-cert-auth=true
+      - name: kube-apiserver
+        after: etcd.service
+        requires: etcd.service
+        updated: "{{ kubernetes_install.changed }}"
+        exec: >-
+          {{ bin_dir }}/kube-apiserver --advertise-address={{ node_ip }} --secure-port=6443
+          --authorization-mode=Node,RBAC --enable-admission-plugins=NodeRestriction
+          --client-ca-file={{ pki_dir }}/ca.crt
+          --tls-cert-file={{ pki_dir }}/apiserver.crt --tls-private-key-file={{ pki_dir }}/apiserver.key
+          --etcd-servers=https://127.0.0.1:2379 --etcd-cafile={{ pki_dir }}/ca.crt
+          --etcd-certfile={{ pki_dir }}/etcd-client.crt --etcd-keyfile={{ pki_dir }}/etcd-client.key
+          --kubelet-certificate-authority={{ pki_dir }}/ca.crt
+          --kubelet-client-certificate={{ pki_dir }}/apiserver-kubelet.crt
+          --kubelet-client-key={{ pki_dir }}/apiserver-kubelet.key
+          --kubelet-preferred-address-types=InternalIP,Hostname
+          --service-account-issuer=https://kubernetes.default.svc.{{ cluster_domain }}
+          --service-account-key-file={{ pki_dir }}/service-account.pub
+          --service-account-signing-key-file={{ pki_dir }}/service-account.key
+          --service-cluster-ip-range={{ service_cidr }}
+      - name: kube-controller-manager
+        after: kube-apiserver.service
+        updated: "{{ kubernetes_install.changed }}"
+        exec: >-
+          {{ bin_dir }}/kube-controller-manager --kubeconfig={{ kube_dir }}/kube-controller-manager.conf
+          --authentication-kubeconfig={{ kube_dir }}/kube-controller-manager.conf
+          --authorization-kubeconfig={{ kube_dir }}/kube-controller-manager.conf
+          --bind-address=127.0.0.1 --allocate-node-cidrs=true --cluster-cidr={{ pod_cidr }}
+          --node-cidr-mask-size-ipv4=24 --service-cluster-ip-range={{ service_cidr }}
+          --cluster-signing-cert-file={{ pki_dir }}/ca.crt --cluster-signing-key-file={{ pki_dir }}/ca.key
+          --root-ca-file={{ pki_dir }}/ca.crt --service-account-private-key-file={{ pki_dir }}/service-account.key
+          --use-service-account-credentials=true
+      - name: kube-scheduler
+        after: kube-apiserver.service
+        updated: "{{ kubernetes_install.changed }}"
+        exec: >-
+          {{ bin_dir }}/kube-scheduler --kubeconfig={{ kube_dir }}/kube-scheduler.conf
+          --authentication-kubeconfig={{ kube_dir }}/kube-scheduler.conf
+          --authorization-kubeconfig={{ kube_dir }}/kube-scheduler.conf --bind-address=127.0.0.1
+
+- name: Wait for etcd to accept authenticated requests
+  ansible.builtin.command:
+    argv:
+      - "{{ bin_dir }}/etcdctl"
+      - --endpoints=https://127.0.0.1:2379
+      - "--cacert={{ pki_dir }}/ca.crt"
+      - "--cert={{ pki_dir }}/etcd-client.crt"
+      - "--key={{ pki_dir }}/etcd-client.key"
+      - endpoint
+      - health
+  register: etcd_health
+  changed_when: false
+  until: etcd_health.rc == 0
+  retries: 30
+  delay: 2
+
+- name: Wait for the API server to report ready
+  ansible.builtin.command: "{{ bin_dir }}/kubectl --kubeconfig={{ kube_dir }}/admin.conf get --raw=/readyz"
+  register: api_health
+  changed_when: false
+  until: api_health.rc == 0
+  retries: 45
+  delay: 2
+
+- name: Grant the API server access to the kubelet API
+  ansible.builtin.command: "{{ bin_dir }}/kubectl --kubeconfig={{ kube_dir }}/admin.conf apply -f -"
+  args:
+    stdin: |
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: lab-apiserver-to-kubelet
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: system:kubelet-api-admin
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: kube-apiserver-kubelet
+  register: kubelet_binding
+  changed_when: "'unchanged' not in kubelet_binding.stdout"
+
+- name: Render the macOS API endpoint in a kubeconfig
+  ansible.builtin.template:
+    src: kubeconfig.j2
+    dest: "{{ kube_dir }}/admin-external.conf"
+    mode: "0600"
+  vars:
+    client_name: admin
+    client_api: "{{ api_external }}"
+
+- name: Embed the admin credentials and CA in the exported kubeconfig
+  ansible.builtin.command: >-
+    {{ bin_dir }}/kubectl --kubeconfig={{ kube_dir }}/admin-external.conf
+    config view --raw --flatten
+  register: external_kubeconfig
+  changed_when: false
+  no_log: true
+
+- name: Make a private directory for the exported kubeconfig
+  ansible.builtin.file:
+    path: "{{ playbook_dir }}/.state"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Save the standalone admin kubeconfig
+  ansible.builtin.copy:
+    content: "{{ external_kubeconfig.stdout }}\n"
+    dest: "{{ playbook_dir }}/.state/kubeconfig"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  no_log: true

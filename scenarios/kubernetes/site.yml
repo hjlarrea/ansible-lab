@@ -1,0 +1,140 @@
+- name: Prepare the Docker nodes
+  hosts: control_plane:workers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Check the requested networking mode
+      ansible.builtin.assert:
+        that: lab_cni in ['bridge', 'none']
+        fail_msg: "Set lab_cni to bridge or none."
+      run_once: true
+
+    - name: Wait for node SSH access
+      ansible.builtin.wait_for_connection:
+        timeout: 45
+
+    - name: Check whether the cluster already has a networking mode
+      ansible.builtin.stat:
+        path: "{{ kube_dir }}/lab-cni"
+      register: cni_marker
+      when: inventory_hostname in groups.control_plane
+
+    - name: Enforce the networking mode recorded at bootstrap
+      when: inventory_hostname in groups.control_plane and cni_marker.stat.exists
+      block:
+        - name: Read the recorded networking mode
+          ansible.builtin.slurp:
+            src: "{{ kube_dir }}/lab-cni"
+          register: recorded_cni
+
+        - name: Require a fresh cluster when switching modes
+          ansible.builtin.assert:
+            that: (recorded_cni.content | b64decode | trim) == lab_cni
+            fail_msg: "The cluster already uses {{ recorded_cni.content | b64decode | trim }}. Run docker compose down and start fresh to switch lab_cni."
+
+    - name: Create configuration, credentials and download directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ kube_dir }}"
+        - "{{ pki_dir }}"
+        - "{{ cache_dir }}"
+
+    - name: Record the cluster networking mode
+      ansible.builtin.copy:
+        content: "{{ lab_cni }}\n"
+        dest: "{{ kube_dir }}/lab-cni"
+        mode: "0600"
+      when: inventory_hostname in groups.control_plane
+
+- name: Bootstrap the Kubernetes control plane
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Install and configure the control plane
+      ansible.builtin.import_tasks: tasks/control-plane.yml
+
+- name: Bootstrap the Kubernetes workers
+  hosts: workers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Install and configure the workers
+      ansible.builtin.import_tasks: tasks/workers.yml
+
+- name: Verify registration and read Kubernetes PodCIDR allocations
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Wait for each worker to register and receive its PodCIDR
+      ansible.builtin.command:
+        argv:
+          - "{{ bin_dir }}/kubectl"
+          - "--kubeconfig={{ kube_dir }}/admin.conf"
+          - get
+          - node
+          - "{{ item }}"
+          - "-o=jsonpath={.spec.podCIDR}"
+      loop: "{{ groups.workers }}"
+      register: node_subnets
+      changed_when: false
+      until: node_subnets.rc == 0 and node_subnets.stdout.endswith('/24')
+      retries: 45
+      delay: 2
+
+    - name: Build a worker-to-PodCIDR map
+      ansible.builtin.set_fact:
+        worker_pod_cidrs: "{{ dict(node_subnets.results | map(attribute='item') | zip(node_subnets.results | map(attribute='stdout'))) }}"
+
+- name: Configure default pod networking
+  hosts: control_plane:workers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    worker_pod_cidrs: "{{ hostvars[groups.control_plane[0]].worker_pod_cidrs }}"
+  tasks:
+    - name: Install the Hard Way bridge and routes
+      ansible.builtin.include_tasks: tasks/bridge.yml
+      when: lab_cni == 'bridge'
+
+- name: Deploy Kubernetes DNS and report readiness
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Apply the CoreDNS manifests
+      ansible.builtin.command: "{{ bin_dir }}/kubectl --kubeconfig={{ kube_dir }}/admin.conf apply -f -"
+      args:
+        stdin: "{{ lookup('ansible.builtin.template', 'coredns.yml.j2') }}"
+      register: dns_apply
+      changed_when: "dns_apply.stdout_lines | reject('search', ' unchanged$') | list | length > 0"
+
+    - name: Verify both workers and CoreDNS are ready
+      when: lab_cni == 'bridge'
+      block:
+        - name: Wait for workers to become ready
+          ansible.builtin.command: >-
+            {{ bin_dir }}/kubectl --kubeconfig={{ kube_dir }}/admin.conf wait
+            --for=condition=Ready nodes --all --timeout=180s
+          changed_when: false
+
+        - name: Wait for CoreDNS to become ready
+          ansible.builtin.command: >-
+            {{ bin_dir }}/kubectl --kubeconfig={{ kube_dir }}/admin.conf -n kube-system
+            wait --for=condition=Available deployment/coredns --timeout=180s
+          changed_when: false
+
+    - name: Show how to reach the provisioned cluster
+      ansible.builtin.debug:
+        msg: >-
+          Run kubectl --kubeconfig .state/kubeconfig get nodes.
+          {{ 'Install your chosen CNI to make workers and CoreDNS ready.' if lab_cni == 'none' else 'Both workers and CoreDNS are ready.' }}

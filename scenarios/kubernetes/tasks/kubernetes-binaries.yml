@@ -1,0 +1,9 @@
+- name: Install verified Kubernetes binaries
+  ansible.builtin.get_url:
+    url: "https://dl.k8s.io/release/{{ kubernetes_version }}/bin/linux/arm64/{{ item }}"
+    checksum: "sha256:{{ kubernetes_sha256[item] }}"
+    dest: "{{ bin_dir }}/{{ item }}"
+    mode: "0755"
+    timeout: 120
+  loop: "{{ kubernetes_binaries }}"
+  register: kubernetes_install

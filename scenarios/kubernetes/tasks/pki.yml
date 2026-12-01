@@ -1,0 +1,86 @@
+- name: Install certificate issuer
+  ansible.builtin.copy:
+    src: issue-certificate.sh
+    dest: "{{ bin_dir }}/lab-issue-certificate"
+    mode: "0700"
+
+- name: Create the Kubernetes CA
+  ansible.builtin.command:
+    argv: ["{{ bin_dir }}/lab-issue-certificate", "{{ pki_dir }}", ca, /CN=ansible-kubernetes-ca, ca]
+    creates: "{{ pki_dir }}/ca.crt"
+
+- name: Issue control plane and shared client certificates
+  ansible.builtin.command:
+    argv:
+      - "{{ bin_dir }}/lab-issue-certificate"
+      - "{{ pki_dir }}"
+      - "{{ item.name }}"
+      - "{{ item.subject }}"
+      - "{{ item.profile | default('client') }}"
+      - "{{ item.san | default('') }}"
+    creates: "{{ pki_dir }}/{{ item.name }}.crt"
+  loop:
+    - name: apiserver
+      subject: /CN=kube-apiserver
+      profile: server
+      san: "IP:127.0.0.1,IP:{{ node_ip }},IP:{{ service_ip }},DNS:kubernetes,DNS:kubernetes.default,DNS:kubernetes.default.svc,DNS:kubernetes.default.svc.{{ cluster_domain }}"
+    - name: etcd
+      subject: /CN=etcd
+      profile: server
+      san: IP:127.0.0.1
+    - {name: etcd-client, subject: /CN=kube-apiserver-etcd}
+    - {name: apiserver-kubelet, subject: /CN=kube-apiserver-kubelet}
+    - {name: admin, subject: /CN=lab-admin/O=system:masters}
+    - {name: kube-controller-manager, subject: /CN=system:kube-controller-manager}
+    - {name: kube-scheduler, subject: /CN=system:kube-scheduler}
+    - {name: kube-proxy, subject: /CN=system:kube-proxy}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Issue worker client certificates for the Node authorizer
+  ansible.builtin.command:
+    argv:
+      - "{{ bin_dir }}/lab-issue-certificate"
+      - "{{ pki_dir }}"
+      - "{{ item }}-client"
+      - "/CN=system:node:{{ item }}/O=system:nodes"
+      - client
+    creates: "{{ pki_dir }}/{{ item }}-client.crt"
+  loop: "{{ groups.workers }}"
+
+- name: Issue worker serving certificates for the API server
+  ansible.builtin.command:
+    argv:
+      - "{{ bin_dir }}/lab-issue-certificate"
+      - "{{ pki_dir }}"
+      - "{{ item }}-server"
+      - "/CN={{ item }}"
+      - server
+      - "IP:{{ hostvars[item].node_ip }},DNS:{{ item }}"
+    creates: "{{ pki_dir }}/{{ item }}-server.crt"
+  loop: "{{ groups.workers }}"
+
+- name: Generate the service account signing key
+  ansible.builtin.shell: |
+    set -eu
+    umask 077
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out service-account.key.tmp
+    mv service-account.key.tmp service-account.key
+  args:
+    chdir: "{{ pki_dir }}"
+    creates: "{{ pki_dir }}/service-account.key"
+
+- name: Export the service account verification key
+  ansible.builtin.command:
+    argv: [openssl, pkey, -in, service-account.key, -pubout, -out, service-account.pub]
+    chdir: "{{ pki_dir }}"
+    creates: "{{ pki_dir }}/service-account.pub"
+
+- name: Render control plane kubeconfigs
+  ansible.builtin.template:
+    src: kubeconfig.j2
+    dest: "{{ kube_dir }}/{{ client_name }}.conf"
+    mode: "0600"
+  loop: [admin, kube-controller-manager, kube-scheduler]
+  loop_control:
+    loop_var: client_name

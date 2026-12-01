@@ -1,0 +1,20 @@
+- name: Render systemd units
+  ansible.builtin.template:
+    src: service.j2
+    dest: "/etc/systemd/system/{{ service.name }}.service"
+    mode: "0644"
+  loop: "{{ services }}"
+  loop_control:
+    loop_var: service
+    label: "{{ service.name }}"
+  register: service_units
+
+- name: Enable and start components in dependency order
+  ansible.builtin.systemd_service:
+    name: "{{ item.service.name }}"
+    enabled: true
+    daemon_reload: "{{ item.changed }}"
+    state: "{{ 'restarted' if item.changed or (item.service.updated | default(false)) else 'started' }}"
+  loop: "{{ service_units.results }}"
+  loop_control:
+    label: "{{ item.service.name }}"
