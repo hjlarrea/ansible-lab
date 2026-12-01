@@ -1,55 +1,53 @@
 # 🛠️ Ansible Lab with Docker Compose
 
-## ⚡ Quick Start
+## Quick start
 
-```bash
-# 0. Requirements
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/)
-- [Ansible](https://docs.ansible.com/ansible/latest/installation_guide/index.html) (`brew install ansible` or `pipx install ansible`)
+Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and [Ansible](https://docs.ansible.com/ansible/latest/installation_guide/index.html). Run the commands below from the repository root.
 
-# 1. Clone the repo and enter it
-git clone https://github.com/<your-username>/ansible-lab.git
-cd ansible-lab
-
-# 2. Generate SSH keys for the lab
-mkdir -p keys && ssh-keygen -t ed25519 -f keys/id_ed25519 -N ""
-
-# 3. Build and start the lab environment
+```sh
+mkdir -p keys
+test -f keys/id_ed25519 || ssh-keygen -t ed25519 -f keys/id_ed25519 -N ''
 export PUBKEY="$(cat keys/id_ed25519.pub)"
-docker compose up -d --build
-
-# 4. Run Ansible playbooks (from the ansible folder)
-cd ansible
-ansible all -m ping
-ansible-playbook playbooks/web.yml
 ```
+
+### Nginx
+
+```sh
+docker compose --profile web up -d --build
+ansible lab -m ping
+ansible-playbook ansible/playbooks/web.yml
+```
+
+### Kubernetes
+
+```sh
+docker compose -p ansible-kubernetes --profile kubernetes up -d --build
+ansible-playbook ansible/playbooks/kubernetes/site.yml
+```
+
+The profiles select the containers in the shared Compose file. The Kubernetes commands use their own Compose project so you can restart or reset either lab independently. See the [Kubernetes lab guide](ansible/playbooks/kubernetes/README.md) for smoke tests and CNI experiments.
 
 ## Introduction
 
 This repository contains a simple laboratory to practice [Ansible](https://docs.ansible.com/) without needing real servers.  
-It provides a lightweight environment with:
+The Nginx scenario provides a lightweight environment with:
 	•	1 Ansible control node (your own machine, where you run ansible)
 	•	2 managed nodes (Docker containers reachable via SSH)
 	•	Iniitial playbooks to test connectivity and install a basic service (Nginx). You can build beyond these to practice.
-
-## Kubernetes scenario
-
-[Kubernetes the Hard Way with Ansible](scenarios/kubernetes/README.md) runs one control plane and two worker containers on Apple Silicon Docker Desktop. It includes a bridge CNI and CoreDNS, with a clean bootstrap mode for installing a different CNI.
 
 ## 📂 Repository Structure
 
 ```
 ansible-lab/
-├─ ansible/ # Ansible configuration, inventory, playbooks
-│  ├─ ansible.cfg
-│  ├─ inventory.ini
+├─ ansible.cfg # Shared Ansible configuration
+├─ ansible/
+│  ├─ inventory.yml # Shared inventory, grouped by role
 │  └─ playbooks/
 │     ├─ ping.yml
-│     └─ web.yml
-├─ docker/ # Docker build context for managed nodes
-│  └─ Dockerfile
-├─ scenarios/kubernetes/ # Kubernetes the Hard Way with Ansible
-├─ docker-compose.yml # Orchestrates lab nodes
+│     ├─ web.yml
+│     └─ kubernetes/ # Kubernetes the Hard Way with Ansible
+├─ docker/ # Shared build context for managed nodes
+├─ docker-compose.yml # Web and Kubernetes profiles
 ├─ keys/ # SSH keypair for lab access
 └─ README.md
 ```

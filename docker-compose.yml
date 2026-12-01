@@ -1,20 +1,69 @@
-version: "3.9"
+x-ssh-node: &ssh-node
+  platform: linux/arm64
+  build: &node-build
+    context: ./docker
+    args:
+      PUBKEY: ${PUBKEY:-}
+    target: web
+
+x-kubernetes-node: &kubernetes-node
+  <<: *ssh-node
+  profiles: [kubernetes]
+  image: ansible-kubernetes-node:ubuntu-24.04
+  build:
+    <<: *node-build
+    target: kubernetes
+  privileged: true
+  cgroup: private
+  tmpfs:
+    - /run
+    - /run/lock
+  stop_signal: SIGRTMIN+3
+  stop_grace_period: 45s
+  sysctls:
+    net.ipv4.ip_forward: "1"
+
 services:
   node1:
-    build:
-      context: ./docker
-      args:
-        PUBKEY: ${PUBKEY}
+    <<: *ssh-node
+    profiles: [web]
     hostname: node1
-    platform: linux/arm64
     ports:
       - "2221:22"
   node2:
-    build:
-      context: ./docker
-      args:
-        PUBKEY: ${PUBKEY}
+    <<: *ssh-node
+    profiles: [web]
     hostname: node2
-    platform: linux/arm64
     ports:
       - "2222:22"
+  control:
+    <<: *kubernetes-node
+    hostname: control
+    ports:
+      - "127.0.0.1:2231:22"
+      - "127.0.0.1:16443:6443"
+    networks:
+      nodes:
+        ipv4_address: 172.30.240.10
+  worker-1:
+    <<: *kubernetes-node
+    hostname: worker-1
+    ports:
+      - "127.0.0.1:2232:22"
+    networks:
+      nodes:
+        ipv4_address: 172.30.240.11
+  worker-2:
+    <<: *kubernetes-node
+    hostname: worker-2
+    ports:
+      - "127.0.0.1:2233:22"
+    networks:
+      nodes:
+        ipv4_address: 172.30.240.12
+
+networks:
+  nodes:
+    ipam:
+      config:
+        - subnet: 172.30.240.0/24
