@@ -1,0 +1,52 @@
+- name: Enable bridged IPv4 traffic processing by iptables
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/90-lab-bridge.conf
+    content: "net.bridge.bridge-nf-call-iptables = 1\n"
+    mode: "0644"
+  when: inventory_hostname in groups.workers
+  register: bridge_sysctl
+
+- name: Apply bridge sysctl immediately
+  ansible.builtin.command: sysctl -p /etc/sysctl.d/90-lab-bridge.conf
+  when: bridge_sysctl.changed
+
+- name: Render pod routes and egress rules
+  ansible.builtin.template:
+    src: pod-routes.sh.j2
+    dest: "{{ bin_dir }}/lab-pod-routes"
+    mode: "0755"
+  register: pod_routes
+
+- name: Install the pod routes service
+  ansible.builtin.copy:
+    src: lab-pod-routes.service
+    dest: /etc/systemd/system/lab-pod-routes.service
+    mode: "0644"
+  register: pod_routes_unit
+
+- name: Apply pod routes and restore them on boot
+  ansible.builtin.systemd_service:
+    name: lab-pod-routes.service
+    daemon_reload: "{{ pod_routes_unit.changed }}"
+    enabled: true
+    state: "{{ 'restarted' if pod_routes.changed or pod_routes_unit.changed else 'started' }}"
+
+- name: Configure the bridge and host-local IPAM on workers
+  ansible.builtin.template:
+    src: bridge.conflist.j2
+    dest: /etc/cni/net.d/10-lab-bridge.conflist
+    mode: "0644"
+  when: inventory_hostname in groups.workers
+  register: bridge_config
+
+- name: Load the bridge CNI in containerd
+  ansible.builtin.systemd_service:
+    name: containerd.service
+    state: restarted
+  when: bridge_config.changed
+
+- name: Keep kubelet running after the runtime reload
+  ansible.builtin.systemd_service:
+    name: kubelet.service
+    state: started
+  when: inventory_hostname in groups.workers

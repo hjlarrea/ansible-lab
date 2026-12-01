@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+{% for worker in groups.workers if worker != inventory_hostname %}
+ip route replace {{ worker_pod_cidrs[worker] }} via {{ hostvars[worker].node_ip }}
+{% endfor %}
+{% if inventory_hostname in groups.workers %}
+
+# Keep pod addresses intact inside the cluster, but make egress routable by Docker.
+set -- -s {{ worker_pod_cidrs[inventory_hostname] }} ! -d {{ pod_cidr }} -o eth0 -j MASQUERADE
+iptables -w -t nat -C POSTROUTING "$@" || iptables -w -t nat -A POSTROUTING "$@"
+{% endif %}

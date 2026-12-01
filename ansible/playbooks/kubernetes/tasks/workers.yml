@@ -1,0 +1,187 @@
+- name: Install worker binaries
+  ansible.builtin.import_tasks: kubernetes-binaries.yml
+  vars:
+    kubernetes_binaries: [kubelet, kube-proxy]
+
+- name: Create worker configuration and CNI directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: [/etc/containerd, /etc/cni/net.d, /opt/cni/bin]
+
+- name: Download verified runtime and CNI artifacts
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    checksum: "sha256:{{ item.checksum }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+    timeout: 120
+  vars:
+    containerd_archive: "containerd-{{ containerd_version }}-linux-arm64.tar.gz"
+    cni_archive: "cni-plugins-linux-arm64-{{ cni_version }}.tgz"
+  loop:
+    - url: "https://github.com/containerd/containerd/releases/download/v{{ containerd_version }}/{{ containerd_archive }}"
+      checksum: "{{ containerd_sha256 }}"
+      dest: "{{ cache_dir }}/containerd.tar.gz"
+      mode: "0644"
+    - url: "https://github.com/opencontainers/runc/releases/download/{{ runc_version }}/runc.arm64"
+      checksum: "{{ runc_sha256 }}"
+      dest: "{{ bin_dir }}/runc"
+      mode: "0755"
+    - url: "https://github.com/containernetworking/plugins/releases/download/{{ cni_version }}/{{ cni_archive }}"
+      checksum: "{{ cni_sha256 }}"
+      dest: "{{ cache_dir }}/cni.tgz"
+      mode: "0644"
+  loop_control:
+    label: "{{ item.dest }}"
+  register: runtime_artifacts
+
+- name: Install containerd and the standard CNI plugins
+  ansible.builtin.unarchive:
+    src: "{{ cache_dir }}/{{ item.archive }}"
+    dest: "{{ item.dest }}"
+    remote_src: true
+  loop:
+    - {archive: containerd.tar.gz, dest: /usr/local}
+    - {archive: cni.tgz, dest: /opt/cni/bin}
+  register: runtime_install
+
+- name: Read worker credentials from the control plane
+  ansible.builtin.slurp:
+    src: "{{ pki_dir }}/{{ item }}"
+  delegate_to: "{{ groups.control_plane[0] }}"
+  loop:
+    - ca.crt
+    - "{{ inventory_hostname }}-client.crt"
+    - "{{ inventory_hostname }}-client.key"
+    - "{{ inventory_hostname }}-server.crt"
+    - "{{ inventory_hostname }}-server.key"
+    - kube-proxy.crt
+    - kube-proxy.key
+  register: worker_credentials
+  no_log: true
+
+- name: Install worker credentials
+  ansible.builtin.copy:
+    content: "{{ item.content | b64decode }}"
+    dest: "{{ pki_dir }}/{{ item.item }}"
+    mode: "0600"
+  loop: "{{ worker_credentials.results }}"
+  register: worker_pki
+  no_log: true
+
+- name: Render the kubelet and kube-proxy kubeconfigs
+  ansible.builtin.template:
+    src: kubeconfig.j2
+    dest: "{{ kube_dir }}/{{ client_name }}.conf"
+    mode: "0600"
+  loop:
+    - "{{ inventory_hostname }}-client"
+    - kube-proxy
+  loop_control:
+    loop_var: client_name
+  register: worker_kubeconfigs
+
+- name: Configure containerd CRI with the systemd cgroup driver
+  ansible.builtin.copy:
+    dest: /etc/containerd/config.toml
+    mode: "0644"
+    content: |
+      version = 4
+
+      [plugins."io.containerd.cri.v1.images"]
+        # The Docker node's root is already an overlay filesystem.
+        snapshotter = "native"
+
+      [plugins."io.containerd.cri.v1.images".pinned_images]
+        sandbox = "{{ pause_image }}"
+
+      [[plugins."io.containerd.transfer.v1.local".unpack_config]]
+        platform = "linux/arm64"
+        snapshotter = "native"
+        differ = "walking"
+
+      [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
+        runtime_type = "io.containerd.runc.v2"
+
+      [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
+        SystemdCgroup = true
+  register: containerd_config
+
+- name: Configure kubelet authentication, DNS and runtime
+  ansible.builtin.copy:
+    dest: "{{ kube_dir }}/kubelet.yml"
+    mode: "0644"
+    content: |
+      apiVersion: kubelet.config.k8s.io/v1beta1
+      kind: KubeletConfiguration
+      authentication:
+        anonymous:
+          enabled: false
+        webhook:
+          enabled: true
+        x509:
+          clientCAFile: {{ pki_dir }}/ca.crt
+      authorization:
+        mode: Webhook
+      cgroupDriver: systemd
+      containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
+      failSwapOn: false
+      memorySwap:
+        swapBehavior: NoSwap
+      clusterDNS: ["{{ cluster_dns }}"]
+      clusterDomain: {{ cluster_domain }}
+      # Both filesystem signals report the same Docker Desktop VM disk.
+      mergeDefaultEvictionSettings: true
+      evictionHard:
+        nodefs.available: 256Mi
+        imagefs.available: 256Mi
+      readOnlyPort: 0
+      tlsCertFile: {{ pki_dir }}/{{ inventory_hostname }}-server.crt
+      tlsPrivateKeyFile: {{ pki_dir }}/{{ inventory_hostname }}-server.key
+  register: kubelet_config
+
+- name: Configure kube-proxy for iptables and pod CIDR detection
+  ansible.builtin.copy:
+    dest: "{{ kube_dir }}/kube-proxy.yml"
+    mode: "0644"
+    content: |
+      apiVersion: kubeproxy.config.k8s.io/v1alpha1
+      kind: KubeProxyConfiguration
+      clientConnection:
+        kubeconfig: {{ kube_dir }}/kube-proxy.conf
+      mode: iptables
+      clusterCIDR: {{ pod_cidr }}
+      conntrack:
+        # Docker's network namespace cannot change the VM-wide table limit.
+        maxPerCore: 0
+  register: proxy_config
+
+- name: Start the worker components
+  ansible.builtin.include_tasks: services.yml
+  vars:
+    worker_clients_updated: "{{ kubernetes_install.changed or worker_pki.changed or worker_kubeconfigs.changed }}"
+    services:
+      - name: containerd
+        delegate: true
+        updated: "{{ runtime_artifacts.changed or runtime_install.changed or containerd_config.changed }}"
+        exec: "{{ bin_dir }}/containerd"
+      - name: kubelet
+        after: containerd.service
+        requires: containerd.service
+        updated: "{{ worker_clients_updated or kubelet_config.changed }}"
+        exec: >-
+          {{ bin_dir }}/kubelet --config={{ kube_dir }}/kubelet.yml
+          --kubeconfig={{ kube_dir }}/{{ inventory_hostname }}-client.conf --node-ip={{ node_ip }}
+      - name: kube-proxy
+        updated: "{{ worker_clients_updated or proxy_config.changed }}"
+        exec: "{{ bin_dir }}/kube-proxy --config={{ kube_dir }}/kube-proxy.yml"
+
+- name: Wait for kube-proxy to serve its health endpoint
+  ansible.builtin.uri:
+    url: http://127.0.0.1:10256/healthz
+  register: proxy_health
+  until: proxy_health.status == 200
+  retries: 15
+  delay: 2

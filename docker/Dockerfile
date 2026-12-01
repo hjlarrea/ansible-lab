@@ -1,5 +1,5 @@
 # ARM64-friendly base for M2
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS ssh-base
 
 # Avoid interactive tzdata prompts
 ENV DEBIAN_FRONTEND=noninteractive
@@ -23,4 +23,18 @@ RUN echo "${PUBKEY}" > /home/ansible/.ssh/authorized_keys \
   && chmod 600 /home/ansible/.ssh/authorized_keys
 
 EXPOSE 22
+
+FROM ssh-base AS kubernetes
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates conntrack curl ebtables ethtool iproute2 iptables jq \
+      kmod openssl systemd systemd-sysv util-linux \
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -f /etc/ssh/ssh_host_* \
+ && systemctl enable ssh.service
+COPY node-entrypoint.sh /usr/local/sbin/node-entrypoint
+ENV container=docker
+ENTRYPOINT ["/usr/local/sbin/node-entrypoint"]
+
+FROM ssh-base AS web
 CMD ["/usr/sbin/sshd","-D","-e"]
